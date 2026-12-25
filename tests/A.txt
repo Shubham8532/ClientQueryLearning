@@ -1,0 +1,1 @@
+python -c "from src.app.main import ingest_manual; _, chunks = ingest_manual(); tables = [c for c in chunks if '-t' in c.chunk_id]; print('\n\n---\n\n'.join(f'Page {t.page_number} | {t.section_heading}\n{t.content}' for t in tables[:3]))"
