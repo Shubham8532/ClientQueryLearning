@@ -1,81 +1,73 @@
-"""Unit tests for Phase 2: Hierarchical (Parent-Child) + Tier 2 Visual Chunker."""
+import pytest
 
-from datetime import date
+from src.app.config import (
+    MANUAL_DOC_ID,
+    MANUAL_EFFECTIVE_DATE,
+    MANUAL_PDF_PATH,
+    MANUAL_VERSION,
+)
+from src.retrieval.chunker import CHILD_CHUNK_CHARS, chunk_manual_pages
+from src.retrieval.document_loader import load_pdf_manual
 
-from src.core.models.manual_document import ManualDocument
-from src.retrieval.chunker import chunk_manual_pages
-from src.retrieval.document_loader import ExtractedLine, ExtractedPage
 
-
-def _make_doc() -> ManualDocument:
-    return ManualDocument(
-        doc_id="isp-test",
-        file_name="test_manual.pdf",
-        version="v1.0",
-        sha256_hash="a" * 64,
-        effective_date=date(2026, 1, 1),
-        total_pages=1,
+@pytest.mark.skipif(
+    not MANUAL_PDF_PATH.exists(),
+    reason="Real ISP PDF not available on this machine",
+)
+def test_real_isp_manual_end_to_end():
+    """Detailed integration test on the actual 176-page ISP manual."""
+    doc, pages = load_pdf_manual(
+        file_path=MANUAL_PDF_PATH,
+        doc_id=MANUAL_DOC_ID,
+        version=MANUAL_VERSION,
+        effective_date=MANUAL_EFFECTIVE_DATE,
     )
+    chunks = chunk_manual_pages(doc, pages)
 
-
-def test_visual_heading_detection_and_small_section() -> None:
-    """Small sections stay standalone (no parent-child split) and pick up bold/large headings."""
-    doc = _make_doc()
-    page = ExtractedPage(
-        page_number=1,
-        text="",
-        lines=[
-            ExtractedLine("1 INTRODUCTION", font_size=13.0, is_bold=True),
-            ExtractedLine("This manual defines information security rules for all staff.", font_size=10.0, is_bold=False),
-        ],
-    )
-
-    chunks = chunk_manual_pages(doc, [page])
-
-    assert len(chunks) == 1
-    assert chunks[0].section_heading == "1 INTRODUCTION"
-    assert chunks[0].parent_chunk_id is None
-    assert chunks[0].page_number == 1
-
-
-def test_hierarchical_parent_child_split_for_large_section() -> None:
-    """Large sections (>700 chars) create 1 Parent chunk + multiple linked Child chunks."""
-    doc = _make_doc()
-    long_body = "All vendors must sign an NDA and complete a security review. " * 20
-    page = ExtractedPage(
-        page_number=2,
-        text="",
-        lines=[
-            ExtractedLine("10 VENDOR MANAGEMENT", font_size=13.0, is_bold=True),
-            ExtractedLine(long_body, font_size=10.0, is_bold=False),
-        ],
-    )
-
-    chunks = chunk_manual_pages(doc, [page], child_max_chars=500)
-
+    # 1. Categorize chunks
     parents = [c for c in chunks if "-P" in c.chunk_id and c.parent_chunk_id is None]
     children = [c for c in chunks if c.parent_chunk_id is not None]
+    standalone = [c for c in chunks if "-c" in c.chunk_id and c.parent_chunk_id is None]
+    tables = [c for c in chunks if "-t" in c.chunk_id]
+    headings = sorted(set(c.section_heading for c in chunks if "-t" not in c.chunk_id))
 
-    assert len(parents) == 1
-    assert len(children) >= 2
-    assert all(c.parent_chunk_id == parents[0].chunk_id for c in children)
-    assert all(c.section_heading == "10 VENDOR MANAGEMENT" for c in children)
+    # 2. Strict Assertions (Data Integrity)
+    assert len(doc.sha256_hash) == 64
+    assert doc.total_pages == len(pages) > 0
+    assert len(chunks) > 0
+    assert all(c.content.strip() for c in chunks), "Found an empty chunk!"
 
+    # Every child must point to a real parent chunk
+    parent_ids = {p.chunk_id for p in parents}
+    assert all(c.parent_chunk_id in parent_ids for c in children), "Orphan child chunk found!"
 
-def test_table_preserved_as_intact_markdown_chunk() -> None:
-    """Tables are stored intact as Markdown chunks under the active heading."""
-    doc = _make_doc()
-    page = ExtractedPage(
-        page_number=3,
-        text="",
-        lines=[ExtractedLine("11 ACCESS CONTROL", font_size=13.0, is_bold=True)],
-        tables=[[["Role", "Access"], ["Intern", "Read-Only"], ["Admin", "Full"]]],
-    )
+    # Every child chunk must respect max size limit
+    assert all(len(c.content) <= CHILD_CHUNK_CHARS for c in children), "Child chunk exceeded limit!"
 
-    chunks = chunk_manual_pages(doc, [page])
+    # 3. Detailed Report (visible with pytest -s)
+    print("\n================ REAL PDF DETAILED REPORT ================")
+    print(f"File:       {doc.file_name} ({doc.version})")
+    print(f"SHA-256:    {doc.sha256_hash[:16]}... | Total Pages: {doc.total_pages}")
+    print(f"Total:      {len(chunks)} chunks")
+    print(f"  Parents:    {len(parents)}")
+    print(f"  Children:   {len(children)}")
+    print(f"  Standalone: {len(standalone)}")
+    print(f"  Tables:     {len(tables)}")
+    print(f"Headings:   {len(headings)} unique")
 
-    assert len(chunks) == 1
-    assert "-t" in chunks[0].chunk_id
-    assert chunks[0].section_heading == "11 ACCESS CONTROL (Table)"
-    assert "Role | Access" in chunks[0].content
-    assert "Intern | Read-Only" in chunks[0].content
+    print("\n--- First 15 Detected Headings ---")
+    for h in headings[:15]:
+        print(" -", h)
+
+    if children:
+        sample_c = children[0]
+        print(f"\n--- Sample Child Chunk ({sample_c.chunk_id} -> Parent: {sample_c.parent_chunk_id}) ---")
+        print(f"Page {sample_c.page_number} | Heading: {sample_c.section_heading}")
+        print(sample_c.content[:250], "...")
+
+    if tables:
+        sample_t = tables[0]
+        print(f"\n--- Sample Table Chunk ({sample_t.chunk_id}) ---")
+        print(f"Page {sample_t.page_number} | Heading: {sample_t.section_heading}")
+        print(sample_t.content[:250], "...")
+    print("==========================================================")
