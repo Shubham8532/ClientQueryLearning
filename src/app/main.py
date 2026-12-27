@@ -13,13 +13,20 @@ from src.app.config import (
 )
 from src.generation.grounded_drafter import GroundedDrafter
 from src.retrieval.chunker import chunk_manual_pages
-from src.retrieval.document_loader import load_pdf_manual
+from src.retrieval.document_loader import compute_sha256, load_pdf_manual
 from src.retrieval.hybrid_retriever import HybridRetriever, call_ollama_embed
 from src.storage.sqlite_store import SQLiteStore
 
 
-def ingest_manual(save_to_db: bool = True):
-    """Phase 2 + 3: Loads PDF, chunks hierarchically, and saves to SQLite."""
+def ingest_manual(save_to_db: bool = True, force: bool = False):
+    """Phase 2 + 3: Loads PDF, chunks hierarchically, and saves to SQLite only if PDF changed."""
+    store = SQLiteStore(DB_PATH)
+    current_hash = compute_sha256(MANUAL_PDF_PATH)
+
+    if save_to_db and not force and store.get_document_hash(MANUAL_DOC_ID) == current_hash:
+        print(f"[INGEST] PDF unchanged (SHA-256: {current_hash[:12]}...). Skipping ingest.")
+        return None, []
+
     t0 = time.perf_counter()
     doc, pages = load_pdf_manual(
         file_path=MANUAL_PDF_PATH,
@@ -30,7 +37,6 @@ def ingest_manual(save_to_db: bool = True):
     chunks = chunk_manual_pages(doc, pages)
 
     if save_to_db:
-        store = SQLiteStore(DB_PATH)
         store.save_manual_and_chunks(doc, chunks)
         ms = int((time.perf_counter() - t0) * 1000)
         print(f"[INGEST] Saved {len(chunks)} chunks from {doc.total_pages} pages to {DB_PATH} ({ms} ms)")
@@ -94,8 +100,7 @@ def ask_question(
 
 
 if __name__ == "__main__":
-    if not DB_PATH.exists():
-        ingest_manual(save_to_db=True)
+    ingest_manual(save_to_db=True)
 
     ask_question(
         "Please elaborate on the log access controls and how long logs are retained",

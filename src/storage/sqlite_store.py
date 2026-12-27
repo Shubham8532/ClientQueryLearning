@@ -106,6 +106,15 @@ class SQLiteStore:
         """Computes SHA-256 hash of embedded text to invalidate stale cached vectors."""
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    def get_document_hash(self, doc_id: str) -> Optional[str]:
+        """Returns the stored SHA-256 hash for a document, or None if not ingested."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sha256_hash FROM documents WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            return str(row["sha256_hash"]) if row else None
+
     def save_manual_and_chunks(
         self,
         document: ManualDocument,

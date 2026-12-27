@@ -7,7 +7,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from src.app.config import EMBEDDING_MODEL, EMBED_TIMEOUT_SEC, OLLAMA_EMBED_URL
+from src.app.config import EMBEDDING_MODEL, EMBED_TIMEOUT_SEC, OLLAMA_EMBED_URL, USE_GPU
 from src.core.models.document_chunk import DocumentChunk
 from src.storage.sqlite_store import SQLiteStore
 
@@ -39,14 +39,15 @@ def call_ollama_embed(
     base_url: str = OLLAMA_EMBED_URL,
     timeout_sec: int = EMBED_TIMEOUT_SEC,
 ) -> List[float]:
-    """Generates a dense vector embedding via local Ollama HTTP API (CPU-only)."""
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": text,
-            "options": {"num_gpu": 0},  # <-- Force CPU + RAM only
-        }
-    ).encode("utf-8")
+    """Generates a dense vector embedding via local Ollama HTTP API."""
+    payload_dict: dict = {
+        "model": model,
+        "prompt": text,
+    }
+    if not USE_GPU:
+        payload_dict["options"] = {"num_gpu": 0}
+
+    payload = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         base_url,
         data=payload,
@@ -64,6 +65,7 @@ def call_ollama_embed(
         raise RuntimeError(
             f"Ollama embed endpoint unreachable at {base_url}. Run 'ollama serve' and pull '{model}'."
         ) from exc
+
 
 class HybridRetriever:
     """Combines BM25 keyword search and cached semantic vector search via RRF + Parent Expansion."""

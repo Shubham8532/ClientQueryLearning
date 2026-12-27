@@ -33,3 +33,6 @@ MAX_HEADING_CHARS = 85
 MAX_HEADING_WORDS = 10
 CHILD_CHUNK_CHARS = 700
 CHILD_OVERLAP_CHARS = 120
+
+
+USE_GPU = True  # Ghar par True (fast), office laptop par False (CPU-only)
