@@ -1,12 +1,4 @@
-"""Phase 4: Local Ollama Grounded Drafter with Strict Abstention & Q&A Cache.
-
-Pipeline:
-  1. Check SQLite Approved Q&A cache -> instant identical answer if already approved.
-  2. Run HybridRetriever (BM25 + Semantic + RRF + Parent Expansion).
-  3. Abstain safely if no evidence is found.
-  4. Send evidence-only prompt to local Ollama (e.g., qwen2.5:3b).
-  5. Abstain if LLM returns INSUFFICIENT_EVIDENCE; otherwise return draft + citations.
-"""
+"""Phase 4: Local Ollama Grounded Drafter with Strict No-Outside-Fact Guardrails & Q&A Cache."""
 
 import json
 import urllib.error
@@ -14,14 +6,12 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
+from src.app.config import LLM_MODEL, LLM_TIMEOUT_SEC, OLLAMA_GENERATE_URL
 from src.retrieval.hybrid_retriever import HybridRetriever, RetrievalResult
 from src.storage.sqlite_store import SQLiteStore
 
 LlmFn = Callable[[str], str]
-
 ABSTAIN_TOKEN = "INSUFFICIENT_EVIDENCE"
-DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
-DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 
 
 @dataclass
@@ -40,25 +30,25 @@ class DraftResponse:
     """Final output sent to the human reviewer (never auto-emailed to clients)."""
 
     question: str
-    status: str                  # "ANSWERED" | "ABSTAINED" | "CACHED_APPROVED"
-    review_status: str           # "PENDING_REVIEW" | "APPROVED" | "NEEDS_MANUAL_CHECK"
+    status: str          # "ANSWERED" | "ABSTAINED" | "CACHED_APPROVED"
+    review_status: str   # "PENDING_REVIEW" | "APPROVED" | "NEEDS_MANUAL_CHECK"
     draft_text: str
     citations: List[DraftCitation] = field(default_factory=list)
 
 
 def call_local_ollama(
     prompt: str,
-    model: str = DEFAULT_OLLAMA_MODEL,
-    base_url: str = DEFAULT_OLLAMA_URL,
-    timeout_sec: int = 120,
+    model: str = LLM_MODEL,
+    base_url: str = OLLAMA_GENERATE_URL,
+    timeout_sec: int = LLM_TIMEOUT_SEC,
 ) -> str:
-    """Calls a locally running Ollama instance via HTTP (100% offline, zero external APIs)."""
+    """Calls a locally running Ollama instance via HTTP (100% offline, low temperature)."""
     payload = json.dumps(
         {
             "model": model,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0.1},  # Low temp = factual, consistent corporate tone
+            "options": {"temperature": 0.1},
         }
     ).encode("utf-8")
 
@@ -79,7 +69,7 @@ def call_local_ollama(
 
 
 def _build_grounded_prompt(question: str, results: List[RetrievalResult]) -> str:
-    """Constructs a strict corporate drafting prompt that forbids outside knowledge."""
+    """Constructs a strict corporate drafting prompt that blocks outside hallucinations."""
     evidence_blocks = []
     for idx, res in enumerate(results, start=1):
         c = res.chunk
@@ -91,10 +81,12 @@ def _build_grounded_prompt(question: str, results: List[RetrievalResult]) -> str
     return (
         "You are an internal IT/Compliance assistant drafting a professional client response.\n"
         "STRICT RULES:\n"
-        "1. Answer ONLY using the provided Evidence blocks below. Do NOT invent or assume facts.\n"
+        "1. Answer ONLY using the provided EVIDENCE blocks below. Do NOT invent or assume facts.\n"
         f"2. If the evidence does not clearly answer the question, reply with ONLY: {ABSTAIN_TOKEN}\n"
         "3. Write in a polite, concise corporate email tone (start with 'Dear Client,').\n"
-        "4. Cite the exact Section and Page number from the evidence.\n\n"
+        "4. Cite the exact Section and Page number from the evidence.\n"
+        "5. Do NOT mention any control numbers, Annexes, frameworks, MFA, or hashing algorithms unless they appear verbatim in EVIDENCE.\n"
+        f"6. If the question asks about named individuals, external tools, or dates not stated in EVIDENCE, reply with ONLY: {ABSTAIN_TOKEN}\n\n"
         f"EVIDENCE:\n{evidence_text}\n\n"
         f"CLIENT QUESTION:\n{question}\n\n"
         "DRAFT RESPONSE:"
@@ -109,12 +101,11 @@ class GroundedDrafter:
         store: SQLiteStore,
         retriever: HybridRetriever,
         llm_fn: Optional[LlmFn] = None,
-        model_name: str = DEFAULT_OLLAMA_MODEL,
+        model_name: str = LLM_MODEL,
     ) -> None:
         self.store = store
         self.retriever = retriever
         self.model_name = model_name
-        # Allow injecting a mock LLM for fast offline unit tests
         self.llm_fn = llm_fn or (lambda p: call_local_ollama(p, model=self.model_name))
 
     def draft_answer(
@@ -124,7 +115,7 @@ class GroundedDrafter:
         top_k: int = 3,
     ) -> DraftResponse:
         """Generates a grounded draft or safely abstains when evidence is insufficient."""
-        # Step 1: Check Approved Q&A Cache first (guarantees identical answers for repeat queries)
+        # Step 1: Approved Q&A Cache check
         cached = self.store.get_cached_answer(question, manual_version=manual_version)
         if cached:
             return DraftResponse(
@@ -135,7 +126,7 @@ class GroundedDrafter:
                 citations=[],
             )
 
-        # Step 2: Retrieve top-K evidence via Hybrid Search + Parent Expansion
+        # Step 2: Hybrid Retrieval + Parent Expansion
         results = self.retriever.retrieve(question, top_k=top_k)
         if not results:
             return DraftResponse(
@@ -146,7 +137,7 @@ class GroundedDrafter:
                 citations=[],
             )
 
-        # Step 3: Build citations from retrieved evidence
+        # Step 3: Build citations
         citations = [
             DraftCitation(
                 chunk_id=r.chunk.chunk_id,
@@ -158,11 +149,11 @@ class GroundedDrafter:
             for r in results
         ]
 
-        # Step 4: Draft response using local LLM
+        # Step 4: Draft via local LLM
         prompt = _build_grounded_prompt(question, results)
         raw_output = self.llm_fn(prompt).strip()
 
-        # Step 5: Enforce strict abstention if LLM signals insufficient evidence
+        # Step 5: Strict abstention gate
         if not raw_output or ABSTAIN_TOKEN in raw_output:
             return DraftResponse(
                 question=question,

@@ -1,5 +1,8 @@
-"""Local SQLite storage with FTS5 BM25 search, Parent lookup, and Approved Q&A cache."""
+"""Phase 3: Local SQLite store for manuals, FTS5 BM25, persistent vector cache, and Approved Q&A."""
 
+import hashlib
+import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -9,20 +12,24 @@ from src.core.models.manual_document import ManualDocument
 
 
 class SQLiteStore:
-    """Manages local persistence, BM25 keyword search, and approved answer caching."""
+    """Manages local persistence for ISP manuals, hierarchical chunks, vectors, and Q&A cache."""
 
-    def __init__(self, db_path: str | Path = "demo_data/client_query.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "data/client_query.db",
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        """Opens a SQLite connection with dict-like Row access."""
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_schema(self) -> None:
-        """Creates documents, chunks, FTS5 index, and approved_qa cache tables."""
+        """Initializes all tables (documents, chunks, FTS5, chunk_embeddings, approved_qa)."""
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -47,12 +54,24 @@ class SQLiteStore:
                     FOREIGN KEY (doc_id) REFERENCES documents(doc_id)
                 );
 
+                -- FTS5 keyword index (Parents excluded; sirf child/standalone/table chunks)
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                     chunk_id UNINDEXED,
                     section_heading,
                     content
                 );
 
+                -- Persistent local Vector Store (content_hash detects changed chunks)
+                CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                    chunk_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL,
+                    PRIMARY KEY (chunk_id, model_name),
+                    FOREIGN KEY (chunk_id) REFERENCES chunks(chunk_id)
+                );
+
+                -- Approved Q&A Cache for instant verified repeat answers
                 CREATE TABLE IF NOT EXISTS approved_qa (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     normalized_question TEXT UNIQUE NOT NULL,
@@ -66,6 +85,7 @@ class SQLiteStore:
             )
 
     def _row_to_chunk(self, row: sqlite3.Row) -> DocumentChunk:
+        """Converts a SQLite Row into a validated DocumentChunk model."""
         return DocumentChunk(
             chunk_id=row["chunk_id"],
             doc_id=row["doc_id"],
@@ -76,17 +96,35 @@ class SQLiteStore:
             parent_chunk_id=row["parent_chunk_id"],
         )
 
+    @staticmethod
+    def _is_searchable_chunk(chunk: DocumentChunk) -> bool:
+        """Returns True for standalone, table, and child chunks; False for Parent containers."""
+        return "-P" not in chunk.chunk_id or "-c" in chunk.chunk_id
+
+    @staticmethod
+    def _embedding_hash(text: str) -> str:
+        """Computes SHA-256 hash of embedded text to invalidate stale cached vectors."""
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
     def save_manual_and_chunks(
         self,
         document: ManualDocument,
         chunks: List[DocumentChunk],
     ) -> None:
-        """Saves a manual and its hierarchical chunks in a single transaction."""
+        """Saves manual metadata and chunks while preserving unchanged cached embeddings."""
+        incoming_hashes = {
+            chunk.chunk_id: self._embedding_hash(
+                f"{chunk.section_heading}\n{chunk.content}"
+            )
+            for chunk in chunks
+        }
+
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO documents
-                (doc_id, file_name, version, sha256_hash, effective_date, total_pages, is_active)
+                (doc_id, file_name, version, sha256_hash,
+                 effective_date, total_pages, is_active)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -100,8 +138,34 @@ class SQLiteStore:
                 ),
             )
 
+            # Preserve vectors for chunks whose content hash has not changed
+            existing_embeddings = conn.execute(
+                """
+                SELECT e.chunk_id, e.model_name, e.content_hash, e.embedding_json
+                FROM chunk_embeddings e
+                JOIN chunks c ON e.chunk_id = c.chunk_id
+                WHERE c.doc_id = ?
+                """,
+                (document.doc_id,),
+            ).fetchall()
+
+            reusable_vectors = [
+                (
+                    row["chunk_id"],
+                    row["model_name"],
+                    row["content_hash"],
+                    row["embedding_json"],
+                )
+                for row in existing_embeddings
+                if incoming_hashes.get(row["chunk_id"]) == row["content_hash"]
+            ]
+
             conn.execute(
                 "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id = ?)",
+                (document.doc_id,),
+            )
+            conn.execute(
+                "DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id = ?)",
                 (document.doc_id,),
             )
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (document.doc_id,))
@@ -110,7 +174,8 @@ class SQLiteStore:
                 conn.execute(
                     """
                     INSERT INTO chunks
-                    (chunk_id, doc_id, manual_version, page_number, section_heading, content, parent_chunk_id)
+                    (chunk_id, doc_id, manual_version, page_number,
+                     section_heading, content, parent_chunk_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
@@ -123,18 +188,34 @@ class SQLiteStore:
                         chunk.parent_chunk_id,
                     ),
                 )
-                if "-P" not in chunk.chunk_id or "-c" in chunk.chunk_id:
+
+                if self._is_searchable_chunk(chunk):
                     conn.execute(
                         "INSERT INTO chunks_fts (chunk_id, section_heading, content) VALUES (?, ?, ?)",
                         (chunk.chunk_id, chunk.section_heading, chunk.content),
                     )
 
-    def search_bm25(self, query: str, top_k: int = 5) -> List[Tuple[DocumentChunk, float]]:
-        """Searches active manuals using SQLite FTS5 BM25 keyword ranking."""
-        tokens = [t.strip() for t in query.replace('"', "").split() if t.strip()]
+            for vector in reusable_vectors:
+                conn.execute(
+                    """
+                    INSERT INTO chunk_embeddings
+                    (chunk_id, model_name, content_hash, embedding_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    vector,
+                )
+
+    def search_bm25(
+        self,
+        query: str,
+        top_k: int = 5,
+    ) -> List[Tuple[DocumentChunk, float]]:
+        """Runs sanitized SQLite FTS5 BM25 search on active manuals."""
+        tokens = re.findall(r"[A-Za-z0-9_]+", query)
         if not tokens:
             return []
-        fts_query = " OR ".join(f'"{t}"' for t in tokens)
+
+        fts_query = " OR ".join(f'"{token}"' for token in tokens)
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -153,18 +234,20 @@ class SQLiteStore:
         return [(self._row_to_chunk(row), float(row["score"])) for row in rows]
 
     def get_parent_chunk(self, chunk: DocumentChunk) -> DocumentChunk:
-        """Hierarchical expansion: returns the full Parent chunk if this is a Child chunk."""
+        """Expands a matched child chunk to its full Parent section chunk if available."""
         if not chunk.parent_chunk_id:
             return chunk
+
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM chunks WHERE chunk_id = ?",
                 (chunk.parent_chunk_id,),
             ).fetchone()
+
         return self._row_to_chunk(row) if row else chunk
 
     def get_searchable_chunks(self) -> List[DocumentChunk]:
-        """Returns active standalone + child chunks (used for semantic vector search)."""
+        """Returns all non-parent chunks from active manuals for semantic indexing."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -174,14 +257,60 @@ class SQLiteStore:
                 WHERE d.is_active = 1
                 """
             ).fetchall()
+
         return [
-            self._row_to_chunk(r)
-            for r in rows
-            if "-P" not in r["chunk_id"] or "-c" in r["chunk_id"]
+            self._row_to_chunk(row)
+            for row in rows
+            if "-P" not in row["chunk_id"] or "-c" in row["chunk_id"]
         ]
+
+    def save_embedding(
+        self,
+        chunk_id: str,
+        model_name: str,
+        text: str,
+        embedding: List[float],
+    ) -> None:
+        """Persists a single chunk embedding immediately (crash-safe for long CPU runs)."""
+        if not embedding:
+            raise ValueError("Cannot save an empty embedding.")
+
+        content_hash = self._embedding_hash(text)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO chunk_embeddings
+                (chunk_id, model_name, content_hash, embedding_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chunk_id, model_name, content_hash, json.dumps(embedding)),
+            )
+
+    def get_embedding(
+        self,
+        chunk_id: str,
+        model_name: str,
+        text: str,
+    ) -> Optional[List[float]]:
+        """Fetches a cached vector from SQLite if its content hash still matches."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT content_hash, embedding_json
+                FROM chunk_embeddings
+                WHERE chunk_id = ? AND model_name = ?
+                """,
+                (chunk_id, model_name),
+            ).fetchone()
+
+        if not row or row["content_hash"] != self._embedding_hash(text):
+            return None
+
+        return [float(v) for v in json.loads(row["embedding_json"])]
 
     @staticmethod
     def _normalize_question(question: str) -> str:
+        """Normalizes whitespace and case for deterministic Approved Q&A lookup."""
         return " ".join(question.lower().strip().split())
 
     def save_approved_qa(
@@ -191,27 +320,40 @@ class SQLiteStore:
         manual_version: str,
         approved_by: str,
     ) -> None:
-        """Saves a human-approved answer for instant reuse on identical future queries."""
-        norm_q = self._normalize_question(question)
+        """Stores a human-approved answer in the Q&A cache."""
+        normalized_question = self._normalize_question(question)
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO approved_qa
-                (normalized_question, original_question, approved_answer, manual_version, approved_by)
+                (normalized_question, original_question,
+                 approved_answer, manual_version, approved_by)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (norm_q, question.strip(), approved_answer.strip(), manual_version, approved_by),
+                (
+                    normalized_question,
+                    question.strip(),
+                    approved_answer.strip(),
+                    manual_version,
+                    approved_by,
+                ),
             )
 
-    def get_cached_answer(self, question: str, manual_version: str) -> Optional[str]:
-        """Returns the cached approved answer if the exact question was already approved."""
-        norm_q = self._normalize_question(question)
+    def get_cached_answer(
+        self,
+        question: str,
+        manual_version: str,
+    ) -> Optional[str]:
+        """Returns an approved answer if the normalized question exists for this manual version."""
+        normalized_question = self._normalize_question(question)
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT approved_answer FROM approved_qa
+                SELECT approved_answer
+                FROM approved_qa
                 WHERE normalized_question = ? AND manual_version = ?
                 """,
-                (norm_q, manual_version),
+                (normalized_question, manual_version),
             ).fetchone()
+
         return str(row["approved_answer"]) if row else None

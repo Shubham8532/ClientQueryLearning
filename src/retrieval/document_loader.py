@@ -1,4 +1,4 @@
-﻿"""Evidence-preserving PDF ingestion with visual line metadata (font size & bold)."""
+﻿"""Phase 2: Evidence-preserving PDF ingestion with visual line metadata and table extraction."""
 
 import hashlib
 from dataclasses import dataclass, field
@@ -13,7 +13,7 @@ from src.core.models.manual_document import ManualDocument
 
 @dataclass
 class ExtractedLine:
-    """Single visual line from a PDF page with font metadata for Tier 2 heading detection."""
+    """Single visual line from a PDF page with font metadata for heading detection."""
 
     text: str
     font_size: float
@@ -22,7 +22,7 @@ class ExtractedLine:
 
 @dataclass
 class ExtractedPage:
-    """Raw extracted content from a single PDF page with exact page lineage."""
+    """Raw extracted content from a single PDF page with exact 1-based page lineage."""
 
     page_number: int
     text: str
@@ -41,7 +41,7 @@ def compute_sha256(file_path: Path) -> str:
 
 
 def _extract_visual_lines(page: pdfplumber.page.Page) -> List[ExtractedLine]:
-    """Groups PDF words into lines and captures each line's font size and bold status."""
+    """Groups PDF words into visual lines and captures average font size and bold status."""
     words = page.extract_words(extra_attrs=["size", "fontname"]) or []
     if not words:
         return []
@@ -91,12 +91,15 @@ def load_pdf_manual(
         for idx, page in enumerate(pdf.pages, start=1):
             raw_text = (page.extract_text() or "").strip()
             visual_lines = _extract_visual_lines(page)
-
             raw_tables = page.extract_tables() or []
+
+            # Preserve 3D structure: List[Table] -> List[Row] -> List[Cell]
             cleaned_tables = [
                 [[cell.strip() if cell else "" for cell in row] for row in table]
                 for table in raw_tables
+                if table
             ]
+            has_images = len(page.images) > 0
 
             extracted_pages.append(
                 ExtractedPage(
@@ -104,7 +107,7 @@ def load_pdf_manual(
                     text=raw_text,
                     lines=visual_lines,
                     tables=cleaned_tables,
-                    has_images=len(page.images) > 0,
+                    has_images=has_images,
                 )
             )
 

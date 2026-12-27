@@ -1,56 +1,104 @@
-"""Interactive local CLI for ingesting an ISP manual and drafting cited client responses."""
+"""Clean end-to-end entry point for ClientQuery Assistant (Phases 1-5)."""
 
-from datetime import date
-from pathlib import Path
+import time
 
+from src.app.config import (
+    DB_PATH,
+    EMBEDDING_MODEL,
+    LLM_MODEL,
+    MANUAL_DOC_ID,
+    MANUAL_EFFECTIVE_DATE,
+    MANUAL_PDF_PATH,
+    MANUAL_VERSION,
+)
 from src.generation.grounded_drafter import GroundedDrafter
 from src.retrieval.chunker import chunk_manual_pages
 from src.retrieval.document_loader import load_pdf_manual
-from src.retrieval.hybrid_retriever import HybridRetriever
+from src.retrieval.hybrid_retriever import HybridRetriever, call_ollama_embed
 from src.storage.sqlite_store import SQLiteStore
 
 
-def run_cli(pdf_path: str, version: str = "v1.0", db_path: str = "demo_data/client_query.db") -> None:
-    """Ingests a PDF manual into SQLite and starts an interactive Q&A drafting loop."""
-    store = SQLiteStore(db_path)
+def ingest_manual(save_to_db: bool = True):
+    """Phase 2 + 3: Loads PDF, chunks hierarchically, and saves to SQLite."""
+    t0 = time.perf_counter()
+    doc, pages = load_pdf_manual(
+        file_path=MANUAL_PDF_PATH,
+        doc_id=MANUAL_DOC_ID,
+        version=MANUAL_VERSION,
+        effective_date=MANUAL_EFFECTIVE_DATE,
+    )
+    chunks = chunk_manual_pages(doc, pages)
 
-    if Path(pdf_path).exists():
-        print(f"Loading manual: {pdf_path} ...")
-        doc, pages = load_pdf_manual(pdf_path, doc_id=f"isp-{version}", version=version, effective_date=date.today())
-        chunks = chunk_manual_pages(doc, pages)
+    if save_to_db:
+        store = SQLiteStore(DB_PATH)
         store.save_manual_and_chunks(doc, chunks)
-        print(f"Indexed {len(chunks)} hierarchical chunks from {doc.total_pages} pages.\n")
-    else:
-        print(f"PDF not found at {pdf_path}. Using existing SQLite index at {db_path}.\n")
+        ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[INGEST] Saved {len(chunks)} chunks from {doc.total_pages} pages to {DB_PATH} ({ms} ms)")
 
-    retriever = HybridRetriever(store=store, embed_fn=None)  # BM25-first; plug Ollama embedder in V1.1
-    drafter = GroundedDrafter(store=store, retriever=retriever)
+    return doc, chunks
 
-    print("ClientQuery Assistant (Local-First) — type 'exit' to quit.")
-    while True:
-        question = input("\nClient Question > ").strip()
-        if not question or question.lower() in {"exit", "quit"}:
-            break
 
-        response = drafter.draft_answer(question, manual_version=version)
-        print(f"\nStatus: {response.status} | Review: {response.review_status}")
-        print("-" * 60)
-        print(response.draft_text)
-        print("-" * 60)
+def ask_question(
+    question: str,
+    use_embeddings: bool = True,
+    top_k: int = 3,
+) -> None:
+    """Runs Phase 3-5 with full trace: retrieval hits, LLM draft, citations, and Q&A approval."""
+    t0 = time.perf_counter()
+    store = SQLiteStore(DB_PATH)
+    embed_fn = (lambda text: call_ollama_embed(text, model=EMBEDDING_MODEL)) if use_embeddings else None
+    retriever = HybridRetriever(store=store, embed_fn=embed_fn, embed_model_name=EMBEDDING_MODEL)
 
-        if response.citations:
-            print("Evidence Citations:")
-            for c in response.citations:
-                print(f"  - [{c.section_heading}, Page {c.page_number}] {c.verbatim_quote[:120]}...")
+    if use_embeddings:
+        print(f"[EMBED] Loading/building semantic index with '{EMBEDDING_MODEL}'...")
+        total, newly_added = retriever.build_semantic_index()
+        print(
+            f"[EMBED] Ready: {total} searchable chunks "
+            f"({newly_added} newly embedded, {total - newly_added} from SQLite cache)."
+        )
 
-        if response.status == "ANSWERED":
-            approve = input("\nApprove & save to Q&A cache? (y/n) > ").strip().lower()
-            if approve == "y":
-                reviewer = input("Reviewer name > ").strip() or "Analyst"
-                store.save_approved_qa(question, response.draft_text, version, reviewer)
-                print("Saved to Approved Q&A cache.")
+    # 1. Inspect Retrieval
+    results = retriever.retrieve(question, top_k=top_k)
+    print(f"\n========== 1. RETRIEVAL TRACE ({len(results)} hits) ==========")
+    print(f"Query: {question}")
+    for i, r in enumerate(results, start=1):
+        kind = "EXPANDED PARENT" if ("-P" in r.chunk.chunk_id and "-c" not in r.chunk.chunk_id) else "STANDALONE/TABLE"
+        print(f"\n[{i}] {kind} | Chunk: {r.chunk.chunk_id} | Page: {r.chunk.page_number} | RRF: {r.rrf_score}")
+        print(f"    Heading: {r.chunk.section_heading}")
+        print(f"    Matched Child Snippet: {r.matched_snippet[:180].replace(chr(10), ' ')}...")
+        print(f"    Full Context Sent to LLM: {len(r.chunk.content)} chars")
+
+    # 2. Run Grounded Drafter
+    drafter = GroundedDrafter(store=store, retriever=retriever, model_name=LLM_MODEL)
+    response = drafter.draft_answer(question, manual_version=MANUAL_VERSION, top_k=top_k)
+    ms = int((time.perf_counter() - t0) * 1000)
+
+    print(f"\n========== 2. OLLAMA RESPONSE ({LLM_MODEL} | {ms} ms) ==========")
+    print(f"Status: {response.status} | Review: {response.review_status}")
+    print("\n--- Draft Text ---")
+    print(response.draft_text)
+
+    if response.citations:
+        print("\n--- Citations ---")
+        for c in response.citations:
+            print(f" - Page {c.page_number} | {c.section_heading} ({c.chunk_id})")
+    print("========================================")
+
+    # 3. Phase 5: Human Review & Approved Q&A Cache
+    if response.status == "ANSWERED":
+        approve = input("\nApprove & save to Q&A cache? (y/n) > ").strip().lower()
+        if approve == "y":
+            reviewer = input("Reviewer name > ").strip() or "Analyst"
+            store.save_approved_qa(question, response.draft_text, MANUAL_VERSION, reviewer)
+            print("[CACHE] Saved to Approved Q&A cache.")
 
 
 if __name__ == "__main__":
-    manual_file = input("Enter path to ISP PDF manual (or press Enter to use existing DB): ").strip()
-    run_cli(manual_file)
+    if not DB_PATH.exists():
+        ingest_manual(save_to_db=True)
+
+    ask_question(
+        "Please elaborate on the log access controls and how long logs are retained",
+        use_embeddings=True,
+        top_k=3,
+    )
