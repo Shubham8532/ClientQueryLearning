@@ -1,57 +1,30 @@
-$root = "C:\Users\ShubhamYadav\Documents\Claude Code\TCS Platform\Client Query Automation"
-$out  = Join-Path$root "ClientQuery_AllCsCode.md"
-$skip = @('bin', 'obj', '.vs', '.git', '.idea', 'packages', 'node_modules', 'TestResults')
+@'
+from pathlib import Path
 
-if (-not (Test-Path -LiteralPath $root)) {
-    throw "Folder not found: $root"
-}
+root = Path.cwd()
+out = root / "ClientQuery_AllCsCode.md"
+skip = {"bin", "obj", ".vs", ".git", ".idea", "packages", "node_modules", "testresults"}
+lines = ["# Client Query Automation - Structure & .cs Code", "", "## Folder Tree", "```text", f"+ {root.name}/"]
+cs_files = []
 
-$sb = New-Object System.Text.StringBuilder
-$csFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
+def walk(path, depth=1):
+    indent = "  " * depth
+    items = [p for p in path.iterdir() if (p.is_dir() and p.name.lower() not in skip) or (p.is_file() and p.suffix.lower() == ".cs")]
+    items.sort(key=lambda p: (p.is_file(), p.name.lower()))
+    for p in items:
+        if p.is_dir():
+            lines.append(f"{indent}+ {p.name}/")
+            walk(p, depth + 1)
+        else:
+            lines.append(f"{indent}- {p.name}")
+            cs_files.append(p)
 
-function Write-Tree {
-    param([string]$Path, [int]$Depth = 0)
-    $indent = '  ' *$Depth
-    $children = Get-ChildItem -LiteralPath$Path -Force -ErrorAction SilentlyContinue |
-        Where-Object {
-            ($_.PSIsContainer -and ($skip -notcontains$_.Name)) -or
-            (-not $_.PSIsContainer -and$_.Extension -ieq '.cs')
-        } |
-        Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name
+walk(root)
+lines += ["```", "", "## .cs Files Content", ""]
+for f in cs_files:
+    rel = f.relative_to(root)
+    lines += [f"### {rel}", "```csharp", f.read_text(encoding="utf-8-sig", errors="replace"), "```", ""]
 
-    foreach ($c in$children) {
-        if ($c.PSIsContainer) {
-            [void]$sb.AppendLine("$indent+ $($c.Name)/")
-            Write-Tree -Path $c.FullName -Depth ($Depth + 1)
-        } else {
-            [void]$sb.AppendLine("$indent- $($c.Name)")
-            $csFiles.Add($c)
-        }
-    }
-}
-
-[void]$sb.AppendLine("# Client Query Automation - Structure & .cs Code")
-[void]$sb.AppendLine("")
-[void]$sb.AppendLine("## Folder Tree")
-[void]$sb.AppendLine('```text')
-[void]$sb.AppendLine("+ $(Split-Path -Leaf$root)/")
-Write-Tree -Path $root -Depth 1 [void]$sb.AppendLine('```')
-[void]$sb.AppendLine("")
-[void]$sb.AppendLine("## .cs Files Content")
-[void]$sb.AppendLine("")
-
-foreach ($file in $csFiles) {
-    $rel = $file.FullName.Substring($root.TrimEnd('\', '/').Length).TrimStart('\', '/')
-    $content = [System.IO.File]::ReadAllText($file.FullName)
-    [void]$sb.AppendLine("### $rel")
-    [void]$sb.AppendLine('```csharp')
-    [void]$sb.AppendLine($content)
-    [void]$sb.AppendLine('```')
-    [void]$sb.AppendLine("")
-}
-
-$utf8NoBom = New-Object System.Text.UTF8Encoding $false
-[System.IO.File]::WriteAllText($out, $sb.ToString(), $utf8NoBom)
-
-$sizeKB = [math]::Round((Get-Item -LiteralPath $out).Length / 1KB, 1)
-Write-Host "Done! $($csFiles.Count) .cs files saved ($sizeKB KB) -> $out" -ForegroundColor Green
+out.write_text("\n".join(lines), encoding="utf-8")
+print(f"Done! {len(cs_files)} .cs files saved -> {out}")
+'@ | python -
