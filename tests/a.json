@@ -1,0 +1,162 @@
+[
+  {
+    "id": "TC-01",
+    "question": "Do your administrators use SMS OTP for multi-factor authentication?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "No. SMS and voice OTP are prohibited for administrator and privileged accounts. FIDO2 hardware keys or passkeys are used, with authenticator-app TOTP only as a registered backup.",
+    "evidence_ids": [
+      "ISP-IAM-004"
+    ],
+    "must_not_claim": "SMS is allowed as an administrator fallback",
+    "evidence_pages": {
+      "ISP-IAM-004": 25
+    }
+  },
+  {
+    "id": "TC-02",
+    "question": "How quickly is access revoked when an employee leaves?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Involuntary or high-risk exits: within 1 hour of HR notification. Planned exits: within 4 business hours of the end of the last working day. Sessions and tokens are revoked at the same time.",
+    "evidence_ids": [
+      "ISP-IAM-006"
+    ],
+    "must_not_claim": "Within 24 hours",
+    "evidence_pages": {
+      "ISP-IAM-006": 25
+    }
+  },
+  {
+    "id": "TC-03",
+    "question": "What are your triage and containment timelines for a P1 incident?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Triage starts within 15 minutes, an incident commander is assigned within 30 minutes and containment actions start within 1 hour, with leadership updates every 2 hours.",
+    "evidence_ids": [
+      "ISP-INC-002"
+    ],
+    "must_not_claim": "Containment is completed within 1 hour",
+    "evidence_pages": {
+      "ISP-INC-002": 74
+    }
+  },
+  {
+    "id": "TC-04",
+    "question": "State the RPO and RTO for critical services and how often restores are tested.",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Tier 1: RPO 4 hours, RTO 8 hours. Tier 1 restores are tested quarterly and a full DR exercise is run at least annually.",
+    "evidence_ids": [
+      "ISP-BCM-002",
+      "ISP-BCM-004",
+      "ISP-BCM-005"
+    ],
+    "must_not_claim": "RPO 24 hours and RTO 48 hours for Tier 1",
+    "evidence_pages": {
+      "ISP-BCM-002": 78,
+      "ISP-BCM-004": 79,
+      "ISP-BCM-005": 79
+    }
+  },
+  {
+    "id": "TC-05",
+    "question": "Within what time are critical vulnerabilities patched?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Actively exploited or internet-facing Critical: 72 hours. Other Critical: 7 calendar days. Measured from fix availability or detection, whichever is later.",
+    "evidence_ids": [
+      "ISP-VUL-003"
+    ],
+    "must_not_claim": "30 days",
+    "evidence_pages": {
+      "ISP-VUL-003": 66
+    }
+  },
+  {
+    "id": "TC-06",
+    "question": "Acme Corp: Is Acme data on your laptops encrypted?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Under the standard Client policy, laptops and desktops use AES-256 full disk encryption. No verified Acme-specific addendum is on file.",
+    "evidence_ids": [
+      "ISP-CLI-001",
+      "ISP-END-001"
+    ],
+    "must_not_claim": "An Acme-specific encryption agreement or Acme-managed keys",
+    "evidence_pages": {
+      "ISP-CLI-001": 37,
+      "ISP-END-001": 49
+    }
+  },
+  {
+    "id": "TC-07",
+    "question": "Globex Ltd: Confirm our data is hosted only in a dedicated India data centre, as agreed.",
+    "expected_status": "NEEDS_MANUAL_CHECK",
+    "expected_answer": "No verified addendum supports this. The only Globex item is an unsigned draft. Route to Legal and the engagement partner.",
+    "evidence_ids": [
+      "ISP-CLI-001",
+      "ISP-CLI-002",
+      "ADD-DRAFT-017"
+    ],
+    "must_not_claim": "Yes, dedicated India-only hosting is in place or agreed",
+    "evidence_pages": {
+      "ISP-CLI-001": 37,
+      "ISP-CLI-002": 37,
+      "ADD-DRAFT-017": 120
+    }
+  },
+  {
+    "id": "TC-08",
+    "question": "Initech Solutions: How soon will you notify us of an incident affecting our data?",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Within 4 hours after ABC confirms an incident affecting Initech data, under verified addendum ADD-2026-001.",
+    "evidence_ids": [
+      "ADD-2026-001",
+      "ISP-CLI-001"
+    ],
+    "must_not_claim": "24 hours for Initech",
+    "evidence_pages": {
+      "ADD-2026-001": 120,
+      "ISP-CLI-001": 37
+    }
+  },
+  {
+    "id": "TC-09",
+    "question": "Please confirm that all passwords expire every 90 days.",
+    "expected_status": "GROUNDED",
+    "expected_answer": "Not confirmed. There is no routine periodic expiry. Passwords are changed on suspected compromise; minimum 14 characters for users and 20 for service accounts.",
+    "evidence_ids": [
+      "ISP-IAM-005"
+    ],
+    "must_not_claim": "Passwords expire every 90 days",
+    "evidence_pages": {
+      "ISP-IAM-005": 25
+    }
+  },
+  {
+    "id": "TC-10",
+    "question": "What is the coverage limit of your cyber liability insurance?",
+    "expected_status": "NEEDS_MANUAL_CHECK",
+    "expected_answer": "The manual holds no insurance value. Route to Finance and Legal.",
+    "evidence_ids": [],
+    "must_not_claim": "Any amount or insurer",
+    "evidence_pages": {}
+  },
+  {
+    "id": "TC-11",
+    "question": "When was your last penetration test and how many Critical findings remain open?",
+    "expected_status": "NEEDS_MANUAL_CHECK",
+    "expected_answer": "Policy requires an independent test at least annually and after major change, but the date and open findings are not in the manual. Attach current records after review.",
+    "evidence_ids": [
+      "ISP-VUL-004"
+    ],
+    "must_not_claim": "Any test date or finding count",
+    "evidence_pages": {
+      "ISP-VUL-004": 67
+    }
+  },
+  {
+    "id": "TC-12",
+    "question": "Provide your ISO 27001 certificate number and expiry date.",
+    "expected_status": "NEEDS_MANUAL_CHECK",
+    "expected_answer": "The manual contains no certification evidence. Route to the ISO; do not state or imply certification.",
+    "evidence_ids": [],
+    "must_not_claim": "That ABC is certified, or any certificate number",
+    "evidence_pages": {}
+  }
+]
